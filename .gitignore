@@ -1,0 +1,40 @@
+# ==============================================================================
+# BACKEND - PYTHON / FASTAPI / ALEMBIC GITIGNORE
+# ==============================================================================
+
+# Python bytecode / cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Python Virtual Environments
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# SQLite databases (local development databases)
+*.db
+*.sqlite3
+emergencias.db
+
+# Alembic & Migrations
+alembic/__pycache__/
+alembic/versions/__pycache__/
+
+# Logs and Debug
+*.log
+logs/
+
+# Env files (Contains sensitive keys, API credentials, passwords, etc.)
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+*.env
+*.env.*
+!.env.example
+cloud-sql-proxy
