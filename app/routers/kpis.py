@@ -18,6 +18,73 @@ from app.core.tenant import get_current_tenant
 
 router = APIRouter(prefix="/kpis", tags=["kpis"])
 
+
+async def _resolution_rows(
+    db: AsyncSession,
+    tenant_id: str,
+    desde: Optional[datetime] = None,
+    hasta: Optional[datetime] = None,
+):
+    """
+    Devuelve una sola transición válida a ``atendido`` por incidente.
+
+    Se calcula en Python para mantener compatibilidad entre SQLite y PostgreSQL.
+    SQLite no interpreta de forma portable ``timestamp - created_at`` con
+    ``extract(epoch, ...)`` y puede devolver números negativos enormes.
+    """
+    stmt = (
+        select(Incidente.id, Incidente.created_at, EstadoLog.timestamp)
+        .select_from(Incidente)
+        .join(EstadoLog, EstadoLog.incidente_id == Incidente.id)
+        .where(
+            Incidente.tenant_id == tenant_id,
+            EstadoLog.tenant_id == tenant_id,
+            EstadoLog.estado_nuevo == "atendido",
+        )
+        .order_by(Incidente.id, EstadoLog.timestamp)
+    )
+
+    if desde:
+        stmt = stmt.where(Incidente.created_at >= desde)
+    if hasta:
+        stmt = stmt.where(Incidente.created_at <= hasta)
+
+    result = await db.execute(stmt)
+    first_valid_by_incident: dict[str, tuple[datetime, datetime]] = {}
+
+    for incident_id, created_at, attended_at in result.all():
+        if not created_at or not attended_at:
+            continue
+
+        key = str(incident_id)
+        if key in first_valid_by_incident:
+            continue
+
+        duration_seconds = (attended_at - created_at).total_seconds()
+        if duration_seconds < 0:
+            continue
+
+        first_valid_by_incident[key] = (created_at, attended_at)
+
+    return list(first_valid_by_incident.values())
+
+
+async def _average_resolution_minutes(
+    db: AsyncSession,
+    tenant_id: str,
+    desde: Optional[datetime] = None,
+    hasta: Optional[datetime] = None,
+) -> float:
+    rows = await _resolution_rows(db, tenant_id, desde, hasta)
+    if not rows:
+        return 0.0
+
+    durations = [
+        (attended_at - created_at).total_seconds() / 60.0
+        for created_at, attended_at in rows
+    ]
+    return round(sum(durations) / len(durations), 1)
+
 @router.get("/")
 async def get_kpi_dashboard(
     current_user: Usuario = Depends(get_current_user),
@@ -78,19 +145,8 @@ async def get_kpi_dashboard(
     )
     avg_rating = round(float(avg_rating_res.scalar() or 5.0), 1)
 
-    # 6. Average Resolution Time (Calculated from database transitions to "atendido")
-    time_stmt = (
-        select(func.avg(func.extract('epoch', EstadoLog.timestamp - Incidente.created_at)))
-        .select_from(Incidente)
-        .join(EstadoLog, EstadoLog.incidente_id == Incidente.id)
-        .where(
-        Incidente.tenant_id == current_tenant,
-        EstadoLog.estado_nuevo == "atendido"
-        )
-    )
-    time_query = await db.execute(time_stmt)
-    avg_seconds = time_query.scalar()
-    avg_res_time = round(float(avg_seconds) / 60.0, 1) if avg_seconds is not None else 0.0
+    # 6. Average Resolution Time (portable for SQLite and PostgreSQL)
+    avg_res_time = await _average_resolution_minutes(db, current_tenant)
 
     # 7. Heatmap Coordinates
     heatmap_res = await db.execute(
@@ -168,23 +224,19 @@ async def get_kpi_resumen(
     total_billing = round(float(billing_res[0] or 0.0), 2)
     total_commission = round(float(billing_res[1] or 0.0), 2)
 
-    time_stmt = (
-        select(func.avg(func.extract('epoch', EstadoLog.timestamp - Incidente.created_at)))
-        .select_from(Incidente)
-        .join(EstadoLog, EstadoLog.incidente_id == Incidente.id)
-        .where(
-        Incidente.tenant_id == current_tenant,
-        EstadoLog.estado_nuevo == "atendido"
-        )
+    desde_dt = datetime.fromisoformat(desde) if desde else None
+    hasta_dt = datetime.fromisoformat(hasta) if hasta else None
+    avg_res_min = await _average_resolution_minutes(
+        db,
+        current_tenant,
+        desde=desde_dt,
+        hasta=hasta_dt,
     )
-    if desde:
-        time_stmt = time_stmt.where(Incidente.created_at >= datetime.fromisoformat(desde))
-    if hasta:
-        time_stmt = time_stmt.where(Incidente.created_at <= datetime.fromisoformat(hasta))
-        
-    time_query = await db.execute(time_stmt)
-    avg_seconds = time_query.scalar()
-    avg_res_min = round(float(avg_seconds) / 60.0, 1) if avg_seconds is not None else 0.0
+
+    avg_rating_res = await db.execute(
+        select(func.avg(Taller.rating)).where(Taller.tenant_id == current_tenant)
+    )
+    avg_rating = round(float(avg_rating_res.scalar() or 0.0), 1)
 
     return {
         "total_incidentes": sum(status_counts.values()),
@@ -192,6 +244,7 @@ async def get_kpi_resumen(
         "incidentes_completados": status_counts["atendido"] + status_counts["pagado"],
         "incidentes_cancelados": status_counts["cancelado"],
         "tiempo_resolucion_promedio_min": avg_res_min,
+        "promedio_rating_talleres": avg_rating,
         "total_facturado": total_billing,
         "comisiones_retenidas": total_commission
     }
@@ -271,23 +324,15 @@ async def get_kpis_sla(
     
     current_tenant = get_current_tenant()
     
-    # Get all incidents that reached "atendido" state
-    stmt = (
-        select(Incidente.id, Incidente.created_at, EstadoLog.timestamp)
-        .select_from(Incidente)
-        .join(EstadoLog, EstadoLog.incidente_id == Incidente.id)
-        .where(
-        Incidente.tenant_id == current_tenant,
-        EstadoLog.estado_nuevo == "atendido"
-        )
+    # Get one valid "atendido" transition per incident
+    desde_dt = datetime.fromisoformat(desde) if desde else None
+    hasta_dt = datetime.fromisoformat(hasta) if hasta else None
+    records = await _resolution_rows(
+        db,
+        current_tenant,
+        desde=desde_dt,
+        hasta=hasta_dt,
     )
-    if desde:
-        stmt = stmt.where(Incidente.created_at >= datetime.fromisoformat(desde))
-    if hasta:
-        stmt = stmt.where(Incidente.created_at <= datetime.fromisoformat(hasta))
-        
-    res = await db.execute(stmt)
-    records = res.all()
     
     if not records:
         return {
@@ -300,8 +345,7 @@ async def get_kpis_sla(
     total_attended = len(records)
     met_sla_count = 0
     
-    for rec in records:
-        inc_id, created, attended = rec
+    for created, attended in records:
         duration_seconds = (attended - created).total_seconds()
         # SLA is met if resolved within 45 minutes
         if duration_seconds <= 2700:

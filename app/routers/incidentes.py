@@ -4,6 +4,7 @@ from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 import math
 from typing import List, Optional
+from pydantic import BaseModel, Field
 
 from app.core.database import get_db
 from app.core.security import get_current_user
@@ -605,4 +606,266 @@ async def seleccionar_taller_manual(
     }, tenant_id=current_tenant)
     
     return incidente
+class ReasignarTecnicoPayload(BaseModel):
+    tecnico_id: str
+    motivo: str = Field(min_length=8, max_length=240)
 
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    radius_km = 6371.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    delta_phi = math.radians(lat2 - lat1)
+    delta_lambda = math.radians(lon2 - lon1)
+    value = (
+        math.sin(delta_phi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(delta_lambda / 2.0) ** 2
+    )
+    return radius_km * (2.0 * math.atan2(math.sqrt(value), math.sqrt(1.0 - value)))
+
+
+@router.get("/{id}/tecnicos-disponibles")
+async def list_available_technicians_for_incident(
+    id: str,
+    current_user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    CU46: lista técnicos disponibles del tenant, ordenados por proximidad
+    respecto al incidente. El administrador puede usarlos como reemplazo
+    operativo ante demoras, averías o falta de respuesta.
+    """
+    if current_user.tipo != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Solo un administrador puede gestionar reasignaciones operativas.",
+        )
+
+    current_tenant = get_current_tenant()
+    incident_result = await db.execute(
+        select(Incidente)
+        .where(
+            Incidente.id == id,
+            Incidente.tenant_id == current_tenant,
+        )
+        .options(
+            selectinload(Incidente.tecnico),
+            selectinload(Incidente.taller),
+        )
+    )
+    incident = incident_result.scalar_one_or_none()
+    if not incident:
+        raise HTTPException(status_code=404, detail="Incidente no encontrado.")
+
+    allowed_states = {"en_camino", "en_proceso", "en_sitio", "sin_tecnico"}
+    if incident.estado not in allowed_states:
+        raise HTTPException(
+            status_code=400,
+            detail="La reasignación solo está disponible para incidentes operativos activos.",
+        )
+
+    technicians_result = await db.execute(
+        select(Tecnico)
+        .join(Taller, Tecnico.taller_id == Taller.id)
+        .where(
+            Tecnico.tenant_id == current_tenant,
+            Tecnico.disponible == True,
+            Taller.tenant_id == current_tenant,
+            Taller.activo == True,
+        )
+        .options(selectinload(Tecnico.taller))
+    )
+    technicians = technicians_result.scalars().all()
+
+    candidates = []
+    for technician in technicians:
+        if incident.tecnico_id and str(technician.id) == str(incident.tecnico_id):
+            continue
+
+        latitude = technician.latitud
+        longitude = technician.longitud
+
+        if (latitude is None or longitude is None) and technician.taller:
+            latitude = technician.taller.latitud
+            longitude = technician.taller.longitud
+
+        if latitude is None or longitude is None:
+            continue
+
+        distance_km = _haversine_km(
+            incident.latitud,
+            incident.longitud,
+            latitude,
+            longitude,
+        )
+        eta_minutes = max(5, round((distance_km / 25.0) * 60.0 + 5))
+
+        candidates.append(
+            {
+                "id": str(technician.id),
+                "nombre": technician.nombre,
+                "telefono": technician.telefono,
+                "taller_id": str(technician.taller_id),
+                "taller_nombre": technician.taller.nombre if technician.taller else "Taller afiliado",
+                "latitud": latitude,
+                "longitud": longitude,
+                "distancia_km": round(distance_km, 1),
+                "eta_minutos": int(eta_minutes),
+                "mismo_taller": bool(
+                    incident.taller_id
+                    and str(incident.taller_id) == str(technician.taller_id)
+                ),
+            }
+        )
+
+    candidates.sort(
+        key=lambda item: (
+            not item["mismo_taller"],
+            item["distancia_km"],
+            item["nombre"],
+        )
+    )
+    return candidates
+
+
+@router.post("/{id}/reasignar-tecnico", response_model=IncidenteOut)
+async def reassign_incident_technician(
+    id: str,
+    payload: ReasignarTecnicoPayload,
+    current_user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    CU46: libera al técnico anterior, asigna un reemplazo disponible,
+    devuelve el caso a ``en_camino`` y registra el motivo en EstadoLog.
+    """
+    if current_user.tipo != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Solo un administrador puede gestionar reasignaciones operativas.",
+        )
+
+    current_tenant = get_current_tenant()
+    incident_result = await db.execute(
+        select(Incidente)
+        .where(
+            Incidente.id == id,
+            Incidente.tenant_id == current_tenant,
+        )
+        .options(
+            selectinload(Incidente.tecnico),
+            selectinload(Incidente.taller),
+        )
+    )
+    incident = incident_result.scalar_one_or_none()
+    if not incident:
+        raise HTTPException(status_code=404, detail="Incidente no encontrado.")
+
+    allowed_states = {"en_camino", "en_proceso", "en_sitio", "sin_tecnico"}
+    if incident.estado not in allowed_states:
+        raise HTTPException(
+            status_code=400,
+            detail="El incidente no se encuentra en un estado operativo reasignable.",
+        )
+
+    replacement_result = await db.execute(
+        select(Tecnico)
+        .where(
+            Tecnico.id == payload.tecnico_id,
+            Tecnico.tenant_id == current_tenant,
+        )
+        .options(selectinload(Tecnico.taller))
+    )
+    replacement = replacement_result.scalar_one_or_none()
+    if not replacement:
+        raise HTTPException(status_code=404, detail="Técnico de reemplazo no encontrado.")
+
+    if incident.tecnico_id and str(incident.tecnico_id) == str(replacement.id):
+        raise HTTPException(
+            status_code=400,
+            detail="El técnico seleccionado ya está asignado al incidente.",
+        )
+
+    if not replacement.disponible:
+        raise HTTPException(
+            status_code=409,
+            detail="El técnico seleccionado ya no se encuentra disponible.",
+        )
+
+    if not replacement.taller or not replacement.taller.activo:
+        raise HTTPException(
+            status_code=400,
+            detail="El técnico pertenece a un taller inactivo.",
+        )
+
+    previous_technician = incident.tecnico
+    previous_workshop = incident.taller
+    previous_state = incident.estado
+
+    if previous_technician:
+        previous_technician.disponible = True
+
+    replacement.disponible = False
+    incident.tecnico_id = replacement.id
+    incident.taller_id = replacement.taller_id
+    incident.estado = "en_camino"
+
+    previous_technician_name = (
+        previous_technician.nombre if previous_technician else "Sin técnico asignado"
+    )
+    previous_workshop_name = (
+        previous_workshop.nombre if previous_workshop else "Sin taller asignado"
+    )
+
+    log_entry = EstadoLog(
+        incidente_id=incident.id,
+        tenant_id=current_tenant,
+        estado_anterior=previous_state,
+        estado_nuevo="en_camino",
+        nota=(
+            "Reasignación operativa autorizada. "
+            f"Anterior: {previous_technician_name} / {previous_workshop_name}. "
+            f"Nuevo: {replacement.nombre} / {replacement.taller.nombre}. "
+            f"Motivo: {payload.motivo.strip()}"
+        ),
+        actor_id=str(current_user.id),
+    )
+    db.add(log_entry)
+
+    await db.commit()
+
+    refreshed_result = await db.execute(
+        select(Incidente)
+        .where(Incidente.id == incident.id)
+        .options(
+            selectinload(Incidente.cliente),
+            selectinload(Incidente.vehiculo),
+            selectinload(Incidente.taller),
+            selectinload(Incidente.tecnico),
+            selectinload(Incidente.pagos),
+            selectinload(Incidente.cotizaciones),
+        )
+    )
+    refreshed_incident = refreshed_result.scalar_one()
+
+    message = {
+        "event": "tecnico_reasignado",
+        "incidente_id": str(refreshed_incident.id),
+        "estado": refreshed_incident.estado,
+        "tecnico_anterior": previous_technician_name,
+        "tecnico_nuevo": replacement.nombre,
+        "taller_nuevo": replacement.taller.nombre,
+        "motivo": payload.motivo.strip(),
+    }
+    await notification_manager.broadcast_to_group(
+        f"incidente_{refreshed_incident.id}",
+        message,
+        tenant_id=current_tenant,
+    )
+    await notification_manager.broadcast_to_group(
+        f"taller_{replacement.taller_id}",
+        message,
+        tenant_id=current_tenant,
+    )
+
+    return refreshed_incident

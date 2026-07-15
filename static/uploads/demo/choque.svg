@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">
+  <rect width="960" height="540" fill="#eef6f2"/>
+  <rect x="60" y="60" width="840" height="420" rx="32" fill="#ffffff" stroke="#0f9f6e" stroke-width="5"/>
+  <circle cx="480" cy="215" r="72" fill="#0f9f6e" opacity="0.16"/>
+  <path d="M405 285h150l35 52H370l35-52Zm24-70h102l24 70H405l24-70Z" fill="#0f9f6e"/>
+  <text x="480" y="395" text-anchor="middle" font-family="Arial, sans-serif" font-size="34" font-weight="700" fill="#15352b">Daño por colisión</text>
+  <text x="480" y="435" text-anchor="middle" font-family="Arial, sans-serif" font-size="20" fill="#60756d">Evidencia demostrativa · Auxilio.AI Santa Cruz</text>
+</svg>
